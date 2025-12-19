@@ -1,0 +1,233 @@
+Linux IEEE 802.15.4 实现
+=======================
+
+简介
+====
+IEEE 802.15.4 工作组专注于底层两层的标准化：媒体访问控制（MAC）和物理访问（PHY）。对于上层，主要有两种可用选项：
+ - ZigBee - 来自 ZigBee 联盟的专有协议
+ - 6LoWPAN - 在低速率个人区域网络上的 IPv6 网络
+
+Linux-wpan 的目标是提供 IEEE 802.15.4 和 6LoWPAN 协议的完整实现。IEEE 802.15.4 是一套用于组织低速率无线个人区域网络的协议栈。
+
+该协议栈由三个主要部分组成：
+ - IEEE 802.15.4 层；我们选择使用普通的 Berkeley 套接字 API，通用的 Linux 网络堆栈来传输 IEEE 802.15.4 数据消息，以及用于配置/管理的特殊协议通过 netlink
+ - MAC - 提供对共享通道的访问和可靠的数据传输
+ - PHY - 代表设备驱动程序
+
+套接字 API
+==========
+
+```c
+int sd = socket(PF_IEEE802154, SOCK_DGRAM, 0);
+```
+......
+
+地址族、套接字地址等定义在 include/net/af_ieee802154.h 头文件中，或在用户空间包的特殊头文件中（参见 http://wpan.cakelab.org/ 或 https://github.com/linux-wpan/wpan-tools 的 git 树）。
+
+内核端
+=======
+
+像 WiFi 一样，有几种类型的设备实现了 IEEE 802.15.4。
+1) 'HardMAC'。MAC 层在设备本身中实现，设备导出管理（例如 MLME）和数据 API。
+2) 'SoftMAC' 或仅为无线电。这些类型的设备仅是无线电收发器，可能具有某些类型的加速，如自动 CRC 计算和比较，自动 ACK 处理，地址匹配等。
+
+这些类型的设备需要不同的方法才能接入 Linux 内核。
+
+HardMAC
+=======
+
+参见头文件 include/net/ieee802154_netdev.h。你必须实现 Linux net_device，其 .type = ARPHRD_IEEE802154。数据通过普通的 sk_buffs 与套接字族代码交换。在 skb 接收时，skb->cb 必须包含额外信息，如 struct ieee802154_mac_cb 中所描述。在数据包传输期间，skb->cb 用于向设备的 header_ops->create 函数提供额外数据。请注意，这些数据稍后可能会被覆盖（当套接字代码将 skb 提交给 qdisc 时），因此，如果你稍后需要 cb 中的某些信息，你应该自己在 skb->data 中存储信息。
+
+要挂接 MLME 接口，你必须用 struct ieee802154_mlme_ops 实例的指针填充你的 net_device 的 ml_priv 字段。assoc_req、assoc_resp、disassoc_req、start_req 和 scan_req 字段是可选的。所有其他字段都是必需的。
+
+SoftMAC
+=======
+
+MAC 是 IEEE 802.15.4 Linux 栈中的中间层。目前，它提供了驱动程序注册和从属接口管理的接口。
+
+注意：目前仅支持监视器设备类型 - 它是网络嗅探器（例如 WireShark）的 IEEE 802.15.4 栈接口。
+
+这一层很快就会扩展。
+
+参见头文件 include/net/mac802154.h 和 drivers/net/ieee802154/ 中的几个驱动程序。
+
+设备驱动程序 API
+==================
+
+include/net/mac802154.h 定义了以下函数：
+ - struct ieee802154_hw * ieee802154_alloc_hw(size_t priv_data_len, const struct ieee802154_ops *ops):
+   分配一个兼容 IEEE 802.15.4 的硬件设备
+
+ - void ieee802154_free_hw(struct ieee802154_hw *hw):
+   释放分配的硬件设备
+
+ - int ieee802154_register_hw(struct ieee802154_hw *hw):
+   在系统中注册分配的硬件设备，即 PHY
+
+ - void ieee802154_unregister_hw(struct ieee802154_hw *hw):
+   注销已注册的 PHY
+
+此外，IEEE 802.15.4 设备操作结构应该被填充。
+
+假驱动
+======
+此外，还有一个模拟真实设备的驱动可用，它提供了 SoftMAC（fakelb - IEEE 802.15.4 回环驱动）接口。这个选项提供了一个测试和调试堆栈而不需要真实硬件的可能性。
+更多细节请参见 drivers/net/ieee802154 文件夹中的源代码。
+
+6LoWPAN Linux 实现
+==================
+IEEE 802.15.4 标准规定了 127 字节的 MTU，一旦开启安全功能，在不到 250 kbps 的无线链路上，实际的 MAC 有效载荷约为 80 字节。6LoWPAN 适配格式 [RFC4944] 被指定用于在这样的受限链路上承载 IPv6 数据报，考虑到无线传感器网络等应用中预期的有限带宽、内存或能源资源。[RFC4944] 定义了一个网状寻址头部以支持子 IP 转发，一个分片头部以支持 IPv6 最小 MTU 要求 [RFC2460]，以及无状态的 IPv6 数据报头部压缩（LOWPAN_HC1 和 LOWPAN_HC2）以将相对较大的 IPv6 和 UDP 头部压缩到（在最佳情况下）几个字节。
+在 2011 年 9 月，标准更新发布了 [RFC6282]。它废弃了 HC1 和 HC2 压缩，并定义了 IPHC 编码格式，这在 Linux 实现中被使用。
+所有与 6lowpan 相关的代码可以在文件：net/6lowpan/ 和 net/ieee802154/6lowpan/ 中找到。
+设置 6LoWPAN 接口需要：
+1. 添加 IEEE802.15.4 接口并设置频道和 PAN ID；
+2. 通过命令添加 6lowpan 接口，如：# ip link add link wpan0 name lowpan0 type lowpan
+3. 启动 'lowpan0' 接口
+
+
+
+
+
+
+
+
+
+
+
+
+		Linux IEEE 802.15.4 implementation
+
+
+Introduction
+============
+The IEEE 802.15.4 working group focuses on standardization of the bottom
+two layers: Medium Access Control (MAC) and Physical access (PHY). And there
+are mainly two options available for upper layers:
+ - ZigBee - proprietary protocol from the ZigBee Alliance
+ - 6LoWPAN - IPv6 networking over low rate personal area networks
+
+The goal of the Linux-wpan is to provide a complete implementation
+of the IEEE 802.15.4 and 6LoWPAN protocols. IEEE 802.15.4 is a stack
+of protocols for organizing Low-Rate Wireless Personal Area Networks.
+
+The stack is composed of three main parts:
+ - IEEE 802.15.4 layer;  We have chosen to use plain Berkeley socket API,
+   the generic Linux networking stack to transfer IEEE 802.15.4 data
+   messages and a special protocol over netlink for configuration/management
+ - MAC - provides access to shared channel and reliable data delivery
+ - PHY - represents device drivers
+
+
+Socket API
+==========
+
+int sd = socket(PF_IEEE802154, SOCK_DGRAM, 0);
+.....
+
+The address family, socket addresses etc. are defined in the
+include/net/af_ieee802154.h header or in the special header
+in the userspace package (see either http://wpan.cakelab.org/ or the
+git tree at https://github.com/linux-wpan/wpan-tools).
+
+
+Kernel side
+=============
+
+Like with WiFi, there are several types of devices implementing IEEE 802.15.4.
+1) 'HardMAC'. The MAC layer is implemented in the device itself, the device
+   exports a management (e.g. MLME) and data API.
+2) 'SoftMAC' or just radio. These types of devices are just radio transceivers
+   possibly with some kinds of acceleration like automatic CRC computation and
+   comparation, automagic ACK handling, address matching, etc.
+
+Those types of devices require different approach to be hooked into Linux kernel.
+
+
+HardMAC
+=======
+
+See the header include/net/ieee802154_netdev.h. You have to implement Linux
+net_device, with .type = ARPHRD_IEEE802154. Data is exchanged with socket family
+code via plain sk_buffs. On skb reception skb->cb must contain additional
+info as described in the struct ieee802154_mac_cb. During packet transmission
+the skb->cb is used to provide additional data to device's header_ops->create
+function. Be aware that this data can be overridden later (when socket code
+submits skb to qdisc), so if you need something from that cb later, you should
+store info in the skb->data on your own.
+
+To hook the MLME interface you have to populate the ml_priv field of your
+net_device with a pointer to struct ieee802154_mlme_ops instance. The fields
+assoc_req, assoc_resp, disassoc_req, start_req, and scan_req are optional.
+All other fields are required.
+
+
+SoftMAC
+=======
+
+The MAC is the middle layer in the IEEE 802.15.4 Linux stack. This moment it
+provides interface for drivers registration and management of slave interfaces.
+
+NOTE: Currently the only monitor device type is supported - it's IEEE 802.15.4
+stack interface for network sniffers (e.g. WireShark).
+
+This layer is going to be extended soon.
+
+See header include/net/mac802154.h and several drivers in
+drivers/net/ieee802154/.
+
+
+Device drivers API
+==================
+
+The include/net/mac802154.h defines following functions:
+ - struct ieee802154_hw *
+   ieee802154_alloc_hw(size_t priv_data_len, const struct ieee802154_ops *ops):
+   allocation of IEEE 802.15.4 compatible hardware device
+
+ - void ieee802154_free_hw(struct ieee802154_hw *hw):
+   freeing allocated hardware device
+
+ - int ieee802154_register_hw(struct ieee802154_hw *hw):
+   register PHY which is the allocated hardware device, in the system
+
+ - void ieee802154_unregister_hw(struct ieee802154_hw *hw):
+   freeing registered PHY
+
+Moreover IEEE 802.15.4 device operations structure should be filled.
+
+Fake drivers
+============
+
+In addition there is a driver available which simulates a real device with
+SoftMAC (fakelb - IEEE 802.15.4 loopback driver) interface. This option
+provides a possibility to test and debug the stack without usage of real hardware.
+
+See sources in drivers/net/ieee802154 folder for more details.
+
+
+6LoWPAN Linux implementation
+============================
+
+The IEEE 802.15.4 standard specifies an MTU of 127 bytes, yielding about 80
+octets of actual MAC payload once security is turned on, on a wireless link
+with a link throughput of 250 kbps or less.  The 6LoWPAN adaptation format
+[RFC4944] was specified to carry IPv6 datagrams over such constrained links,
+taking into account limited bandwidth, memory, or energy resources that are
+expected in applications such as wireless Sensor Networks.  [RFC4944] defines
+a Mesh Addressing header to support sub-IP forwarding, a Fragmentation header
+to support the IPv6 minimum MTU requirement [RFC2460], and stateless header
+compression for IPv6 datagrams (LOWPAN_HC1 and LOWPAN_HC2) to reduce the
+relatively large IPv6 and UDP headers down to (in the best case) several bytes.
+
+In September 2011 the standard update was published - [RFC6282].
+It deprecates HC1 and HC2 compression and defines IPHC encoding format which is
+used in this Linux implementation.
+
+All the code related to 6lowpan you may find in files: net/6lowpan/*
+and net/ieee802154/6lowpan/*
+
+To setup a 6LoWPAN interface you need:
+1. Add IEEE802.15.4 interface and set channel and PAN ID;
+2. Add 6lowpan interface by command like:
+   # ip link add link wpan0 name lowpan0 type lowpan
+3. Bring up 'lowpan0' interface
